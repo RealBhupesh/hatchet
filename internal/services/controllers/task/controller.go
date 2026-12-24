@@ -729,14 +729,15 @@ func (tc *TasksControllerImpl) handleTaskCancelled(ctx context.Context, tenantId
 		}
 	}
 
-	// send task cancellations to the dispatcher
+	// Signalling workers is best-effort: the tasks are already released at this point, so a failure here must not
+	// prevent the internal events below from being sent, otherwise the run never reaches a terminal state.
 	err = tc.sendTaskCancellationsToDispatcher(ctx, tenantId, tasksToSendToDispatcher)
 
 	if err != nil {
 		err = fmt.Errorf("could not send task cancellations to dispatcher: %w", err)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "could not send task cancellations to dispatcher")
-		return err
+		tc.l.Error().Ctx(ctx).Err(err).Msg("could not signal workers of cancelled tasks")
 	}
 
 	tc.notifyQueuesOnCompletion(ctx, tenantId, res.ReleasedTasks)
@@ -966,15 +967,7 @@ func (tc *TasksControllerImpl) sendTaskCancellationsToDispatcher(ctx context.Con
 		return fmt.Errorf("could not list dispatcher ids for workers: %w", err)
 	}
 
-	// assemble messages
-	dispatcherIdsToPayloads := make(map[uuid.UUID][]tasktypes.SignalTaskCancelledPayload)
-
-	for _, task := range releasedTasks {
-		workerId := task.WorkerId
-		dispatcherId := workerIdToDispatcherId[workerId]
-
-		dispatcherIdsToPayloads[dispatcherId] = append(dispatcherIdsToPayloads[dispatcherId], task)
-	}
+	dispatcherIdsToPayloads := groupCancellationsByDispatcher(releasedTasks, workerIdToDispatcherId)
 
 	// send messages
 	for dispatcherId, payloads := range dispatcherIdsToPayloads {
@@ -1002,6 +995,27 @@ func (tc *TasksControllerImpl) sendTaskCancellationsToDispatcher(ctx context.Con
 	}
 
 	return nil
+}
+
+// groupCancellationsByDispatcher groups cancelled tasks by the dispatcher their worker is connected to. Tasks which were
+// never assigned to a worker, or whose worker has no dispatcher, are omitted because there is nothing to signal.
+func groupCancellationsByDispatcher(
+	tasks []tasktypes.SignalTaskCancelledPayload,
+	workerIdToDispatcherId map[uuid.UUID]uuid.UUID,
+) map[uuid.UUID][]tasktypes.SignalTaskCancelledPayload {
+	res := make(map[uuid.UUID][]tasktypes.SignalTaskCancelledPayload)
+
+	for _, task := range tasks {
+		dispatcherId, ok := workerIdToDispatcherId[task.WorkerId]
+
+		if !ok {
+			continue
+		}
+
+		res[dispatcherId] = append(res[dispatcherId], task)
+	}
+
+	return res
 }
 
 func (tc *TasksControllerImpl) notifyQueuesOnCompletion(ctx context.Context, tenantId uuid.UUID, releasedTasks []*sqlcv1.ReleaseTasksRow) {
