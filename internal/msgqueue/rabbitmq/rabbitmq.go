@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -29,9 +30,15 @@ const MAX_RETRY_COUNT = 15
 const RETRY_INTERVAL = 2 * time.Second
 const RETRY_RESET_INTERVAL = 30 * time.Second
 
-// consumerTimeout is the x-consumer-timeout applied to declared queues: the
+// consumerTimeout is the x-consumer-timeout applied to shared queues: the
 // broker requeues a delivery if it isn't acked within this window.
+//
+// RabbitMQ 4.4+ rejects the argument on classic queues, so it is never set on
+// exclusive queues (which are always classic) and is dropped from shared queues
+// when the broker refuses it. See declareSharedQueue.
 const consumerTimeout = 5 * time.Minute
+
+const consumerTimeoutArg = "x-consumer-timeout"
 
 // MessageQueueImpl implements MessageQueue interface using AMQP.
 type MessageQueueImpl struct {
@@ -518,7 +525,6 @@ func (t *MessageQueueImpl) initQueue(ch *amqp.Channel, q msgqueue.Queue) (string
 	}
 
 	args := make(amqp.Table)
-	args["x-consumer-timeout"] = consumerTimeout.Milliseconds()
 	name := q.Name()
 
 	if !q.IsDLQ() && q.DLQ() != nil && q.DLQ().IsAutoDLQ() {
@@ -561,12 +567,65 @@ func (t *MessageQueueImpl) initQueue(ch *amqp.Channel, q msgqueue.Queue) (string
 		args["x-expires"] = int32(600000)    // 10 minutes
 	}
 
-	if _, err := ch.QueueDeclare(name, q.Durable(), q.AutoDeleted(), q.Exclusive(), false, args); err != nil {
+	if q.Exclusive() {
+		_, err := ch.QueueDeclare(name, q.Durable(), q.AutoDeleted(), true, false, args)
+
+		if err != nil {
+			t.l.Error().Msgf("cannot declare queue: %q, %v", name, err)
+			return "", err
+		}
+
+		return name, nil
+	}
+
+	if err := t.declareSharedQueue(ch, name, q, args); err != nil {
 		t.l.Error().Msgf("cannot declare queue: %q, %v", name, err)
 		return "", err
 	}
 
 	return name, nil
+}
+
+// declareSharedQueue declares a non-exclusive queue with a consumer timeout if
+// the broker supports one for the queue's type, and without it otherwise. The
+// type of a shared queue is the vhost's default, which the client can't see, so
+// support is determined by attempting the declaration.
+//
+// A rejected declaration closes the channel it was made on, so the attempt uses
+// its own channel and leaves ch usable.
+func (t *MessageQueueImpl) declareSharedQueue(ch *amqp.Channel, name string, q msgqueue.Queue, args amqp.Table) error {
+	attemptCh, err := t.subChannels.getConnection().Channel()
+
+	if err != nil {
+		return fmt.Errorf("cannot open channel to declare queue: %w", err)
+	}
+
+	defer attemptCh.Close() // nolint: errcheck
+
+	argsWithTimeout := maps.Clone(args)
+	argsWithTimeout[consumerTimeoutArg] = consumerTimeout.Milliseconds()
+
+	_, err = attemptCh.QueueDeclare(name, q.Durable(), q.AutoDeleted(), false, false, argsWithTimeout)
+
+	if err == nil || !isConsumerTimeoutUnsupported(err) {
+		return err
+	}
+
+	t.l.Debug().Msgf("broker does not support %s for queue %q, declaring without it", consumerTimeoutArg, name)
+
+	_, err = ch.QueueDeclare(name, q.Durable(), q.AutoDeleted(), false, false, args)
+
+	return err
+}
+
+// isConsumerTimeoutUnsupported reports whether a queue declaration failed
+// because the queue's type does not accept x-consumer-timeout.
+func isConsumerTimeoutUnsupported(err error) bool {
+	var amqpErr *amqp.Error
+
+	return errors.As(err, &amqpErr) &&
+		amqpErr.Code == amqp.PreconditionFailed &&
+		strings.Contains(amqpErr.Reason, "invalid arg '"+consumerTimeoutArg+"'")
 }
 
 func (t *MessageQueueImpl) subscribe(
