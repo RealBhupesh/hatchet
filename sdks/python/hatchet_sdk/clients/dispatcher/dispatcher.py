@@ -232,11 +232,13 @@ class DispatcherClient:
             batch_id=action.batch_id,
             event_timestamp=event_timestamp,
             event_type=event_type,
+            # `retry_count` is left unset because a batch start action doesn't carry
+            # the attempt number of its items. The engine falls back to each task's
+            # current attempt, whereas a wrong value causes the event to be ignored.
             items=[
                 BatchActionEventItem(
                     task_run_external_id=item.task_run_external_id,
                     event_payload=item.payload or "",
-                    retry_count=action.retry_count,
                     should_not_retry=item.should_not_retry,
                 )
                 for item in items
